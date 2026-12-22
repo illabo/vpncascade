@@ -105,7 +105,7 @@ _live_prev: dict[str, float] = {}
 #: Cloudflare rather than the gstatic default podkop bakes in: measured from this
 #: router at 0.91s against gstatic's 1.79s, and it is not a Google endpoint, which
 #: matters on a line where Google is partially degraded.
-PROBE_URL = "http://cp.cloudflare.com/generate_204"
+PROBE_URL = "https://cp.cloudflare.com/generate_204"
 
 #: Live-refresh script for the stats page. Kept OUT of the page f-string on
 #: purpose: JavaScript is full of `{` and `}`, which an f-string reads as

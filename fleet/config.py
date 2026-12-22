@@ -188,6 +188,8 @@ class RouterSpec:
     #: machine happens to run `fleet`, so running it from a laptop would quietly
     #: take the laptop out of the tunnel instead of the orchestrator.
     orchestrator_ip: str = ""
+    backend: str = "podkop"
+    xray_version: str = ""
 
 
 @dataclass
@@ -355,6 +357,8 @@ def load(path: str | None = None) -> Inventory:
 
     rt = raw.get("router", {})
     router = RouterSpec(
+        backend=_typed(rt, "backend", "podkop", str),
+        xray_version=_typed(rt, "xray_version", "", str),
         enabled=bool(rt.get("enabled", bool(rt.get("host")))),
         host=_typed(rt, "host", "", str),
         ssh_port=_typed(rt, "ssh_port", 22, int),
@@ -378,6 +382,15 @@ def load(path: str | None = None) -> Inventory:
 
 def _validate(inv: Inventory) -> None:
     problems = []
+    if inv.router.backend not in ("podkop", "xray"):
+        problems.append("router.backend must be podkop or xray")
+    if inv.router.backend == "xray":
+        if inv.cascade or inv.exits.pool_size != 2 or inv.exits.transport != "tcp":
+            problems.append("Xray bridge requires direct mode, two exits and TCP")
+        if not inv.router.enabled or not inv.router.host or not inv.router.strict_host_key:
+            problems.append("Xray bridge requires an enabled router and pinned SSH host")
+        if any(v in ("", "latest") for v in (inv.router.xray_version, inv.defaults.xray_version)):
+            problems.append("pin Xray versions under both defaults and router")
     if inv.cascade:
         if not inv.entry.host and inv.entry.provider == "manual":
             problems.append("entry.host is empty — set the IP of your hand-bought RU VPS")

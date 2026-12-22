@@ -70,8 +70,10 @@ def clash_snapshot(base: str) -> dict:
 
     p = proxies.get("proxies", {})
     for name, v in p.items():
-        # The VLESS outbounds are the exits; everything else is plumbing.
-        if v.get("type") != "VLESS":
+        # The local Xray slots appear as SOCKS in the Clash API.
+        if v.get("type") != "VLESS" and not (
+            v.get("type") == "SOCKS" and name in ("main-1-out", "main-2-out")
+        ):
             continue
         hist = v.get("history") or []
         out["exits"].append({
@@ -168,8 +170,10 @@ def router_probe(ssh_target: str, ssh_key: str = "") -> dict:
         # the outbound numbering: index N becomes `main-N-out`. Verified against a
         # live router by pinning a tag via the Clash API and watching which exit
         # the traffic actually left from.
-        "uci -q get podkop.main.urltest_proxy_links; "
-        "uci -q get podkop.main.proxy_string"
+        "links=$(uci -q get podkop.main.urltest_proxy_links); "
+        "case $links in socks5://127.0.0.1:10801*) "
+        "for slot in 1 2; do jq -r '.outbounds[0].tag' /etc/fleet-xray/slot$slot.json; done;; "
+        "*) echo \"$links\"; uci -q get podkop.main.proxy_string || true;; esac"
     )
     try:
         r = subprocess.run(cmd + [ssh_target, remote], capture_output=True,
@@ -189,7 +193,10 @@ def router_probe(ssh_target: str, ssh_key: str = "") -> dict:
             return ""
     out.update(ok=r.returncode == 0, singbox=_i(0), nft_rules=_i(1),
                dnsproxy=_i(2), dns_type=_s(3), dns_server=_s(4), podkop=_s(5))
-    out["outbound_names"] = _outbound_names(_s(6) + " " + _s(7))
+    if _s(6) and "://" not in _s(6) and _s(7) and "://" not in _s(7):
+        out["outbound_names"] = {"main-1-out": _s(6), "main-2-out": _s(7)}
+    else:
+        out["outbound_names"] = _outbound_names(_s(6) + " " + _s(7))
     return out
 
 

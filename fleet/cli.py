@@ -435,7 +435,10 @@ def cmd_up(args) -> int:
 
 def cmd_rotate(args) -> int:
     inv, state = _load(args)
-    ops.rotate(inv, state, node_id=args.node, force=args.force)
+    if args.resume:
+        ops.resume_bridge(inv, state, args.resume)
+    else:
+        ops.rotate(inv, state, node_id=args.node, force=args.force)
     return 0
 
 
@@ -498,6 +501,11 @@ def cmd_health(args) -> int:
 def cmd_cron(args) -> int:
     """One entry point for the scheduler: reap, top up, rotate, refill, report."""
     inv, state = _load(args)
+    if inv.router.backend == "xray":
+        # Exactly one create path. Never reap a candidate after an ambiguous cutover.
+        ops.rotate(inv, state)
+        return 0
+
     failures = 0
     for name, fn in (
         ("reap", lambda: ops.reap(inv, state)),
@@ -738,6 +746,12 @@ def cmd_router_push(args) -> int:
     return 0
 
 
+def cmd_router_bridge(args) -> int:
+    inv, state = _load(args)
+    routermod.bridge(inv, state, mode=args.action)
+    return 0
+
+
 def cmd_router_status(args) -> int:
     inv, state = _load(args)
     print(routermod.status(inv))
@@ -861,7 +875,9 @@ def build_parser() -> argparse.ArgumentParser:
     u.set_defaults(fn=cmd_up)
 
     r = sub.add_parser("rotate", help="replace exits past max_age_hours")
-    r.add_argument("--node", help="rotate one specific exit")
+    target = r.add_mutually_exclusive_group()
+    target.add_argument("--node", help="rotate one specific exit")
+    target.add_argument("--resume", metavar="CANDIDATE", help="retry an idle Xray replacement without buying another")
     r.add_argument("--force", action="store_true", help="ignore min_age_hours")
     r.set_defaults(fn=cmd_rotate)
 
@@ -909,6 +925,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     rt = sub.add_parser("router", help="the router on your LAN that fleet keeps updated")
     rtsub = rt.add_subparsers(dest="sub", required=True)
+    bridge = rtsub.add_parser("bridge", help="stage local Xray services or verify their live paths")
+    bridge.add_argument("action", choices=("install", "verify"))
+    bridge.set_defaults(fn=cmd_router_bridge)
     rtp = rtsub.add_parser("push", help="send the current exit list to the router")
     rtp.add_argument("--force", action="store_true", help="push even if unchanged")
     rtp.add_argument("--from-file", default="", metavar="PATH",
@@ -938,7 +957,7 @@ def build_parser() -> argparse.ArgumentParser:
 #: same lock. Without this, a manual `fleet up` racing the systemd timer each sees
 #: an under-target pool and both provision — which bills you twice and orphans a
 #: server, because the loser's state write is overwritten.
-_MUTATING = {"up", "rotate", "reap", "sync", "destroy", "cron", "entry", "awg", "client"}
+_MUTATING = {"exit", "router", "up", "rotate", "reap", "sync", "destroy", "cron", "entry", "awg", "client"}
 
 
 class _FleetLock:
@@ -990,7 +1009,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:                                   # noqa: BLE001
         pass
 
-    cmd = getattr(args, "_cmd", None) or (argv or sys.argv[1:] or [""])[0]
+    cmd = args.cmd
     # cron/fleet-cron.sh takes this same lock before invoking us, so locking again
     # here would deadlock against ourselves — which is exactly what happened the
     # first time the timer fired after the lock was added. The wrapper exports

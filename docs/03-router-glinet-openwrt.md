@@ -438,3 +438,61 @@ the tunnel dies.
   checks it.
 - **Don't run both recipes at once** without thinking. An AmneziaWG default route plus
   podkop's TPROXY will fight over the same packets.
+
+## Two local Xray clients behind Podkop
+
+Use this option on an existing direct-mode installation with two TCP exits and
+a working Podkop 0.7 URLTest section named `main`. Podkop keeps the LAN policy,
+DNS, exclusions, mixed proxy and failover. Each numbered SOCKS5 listener on
+loopback belongs to an independent Xray process supervised by procd. The Pi
+updates the affected client when a server changes.
+
+### First installation
+
+1. Stop `fleet.timer` on the Pi and check that `fleet.service` is idle. Back up
+   the Pi inventory and state, plus Beryl's Podkop UCI file, sing-box config
+   and uplink hook. These contain secrets. Keep a working local recovery path.
+2. Pin the server version in `[defaults]` and set `backend = "xray"`,
+   `strict_host_key = true` and a separate `xray_version` in `[router]`.
+   Verify the router's host key on the Pi. The tested versions are 26.10.21
+   on the servers and 26.11.9 on Beryl.
+3. On Beryl install the checksum-verified ARM64 Xray binary as
+   `/usr/bin/fleet-xray` (0755). Install `router/fleet-xray.init` as
+   `/etc/init.d/fleet-xray` (0755) and `router/fleet-xray-apply.sh` as
+   `/usr/libexec/fleet-xray-apply` (0700). Create `/etc/fleet-xray` owned by
+   root with group sing-box and mode 0750. Check for the sing-box user,
+   jq, curl with SOCKS5 support, flock, nft, nslookup and sha256sum.
+4. Run `./bin/fleet router bridge install` on the Pi. This stages and tests
+   both clients. On Beryl enable `/etc/init.d/fleet-xray` at boot and include
+   its restart between dnsproxy and sing-box in the uplink hook, as in
+   `router/podkop-setup.sh`.
+5. With local access and a rollback ready, replace only the two
+   `podkop.main.urltest_proxy_links` values in order with
+   `socks5://127.0.0.1:10801` and `socks5://127.0.0.1:10802`. Commit Podkop
+   and run `/usr/bin/podkop reload`. Confirm LAN access and run
+   `./bin/fleet router bridge verify` on the Pi. Repeat after reboot.
+   Resume the timer only after checking for overdue exits.
+
+### Rotation and recovery
+
+The timer verifies both HTTPS egress IPs, sing-box paths, direct connectivity,
+DNS and Podkop rules. A healthy pool can rotate its oldest overdue exit once
+per invocation. The pool-wide cooldown uses `min_age_hours`. A replacement
+keeps its predecessor's verified TLS hostname if the provider still allows it.
+A candidate must pass an isolated HTTPS check before its live slot changes.
+A failed live check restores the prior files. After the drain interval the Pi verifies the
+new pair again and checks the old server's provider identity before deletion.
+
+A failed preflight leaves the pool in place. A failure after provisioning
+starts leaves a `pending_rotation` marker and can leave an extra billable server.
+The bridge timer stops spending in this state. It skips generic orphan reaping,
+pool top-ups and health-triggered rerolls. Inspect the provider listing, Pi
+state, `state/cron.log` and the two actual egress IPs before intervening.
+If both original slots still match and the replacement is live but idle, correct
+the failure and run `./bin/fleet rotate --resume CANDIDATE` with its exact name.
+This repeats the checks and switch without creating another server. Never
+delete a server still in use. With the timer stopped and no fleet commands
+running, reconcile the provider and Pi to two serving exits. If necessary use
+`./bin/fleet router push` to restore the chosen pair from the reconciled state.
+Verify both paths before clearing the pending marker and resuming the timer.
+A firmware replacement may require reinstalling the router files.

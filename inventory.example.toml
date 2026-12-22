@@ -106,6 +106,9 @@ ru_dns = ["77.88.8.8", "77.88.8.1"]
 #   ssh-copy-id -p 22 root@192.168.8.1
 # ─────────────────────────────────────────────────────────────────────────────
 [router]
+# Optional two-slot bridge. Pin defaults.xray_version and enable strict_host_key first.
+# backend = "xray"
+# xray_version = "26.11.9"
 enabled = false                 # set true once the key is in place
 host    = "root@192.168.8.1"
 client  = "beryl"               # which fleet client this router uses

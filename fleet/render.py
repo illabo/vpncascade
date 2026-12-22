@@ -460,6 +460,45 @@ def parse_subscription(blob: str) -> list[str]:
     return out
 
 
+def xray_slots(uris: list[str], version: str) -> str:
+    """Render isolated, ordered VLESS clients. The listener identity never rotates."""
+    import ipaddress
+    from urllib.parse import parse_qs, unquote, urlsplit
+
+    if len(uris) != 2:
+        raise FleetError("the Xray bridge needs exactly two serving exits")
+    configs = []
+    addresses = set()
+    for slot, uri in enumerate(uris, 1):
+        try:
+            u = urlsplit(uri)
+            addr = ipaddress.IPv4Address(u.hostname)
+            q = parse_qs(u.query)
+            if (u.scheme != "vless" or not u.username or not u.port or not addr.is_global
+                    or addr in addresses or q["security"] != ["reality"]
+                    or q.get("type", ["tcp"]) != ["tcp"] or q["flow"] != [_flow("tcp")]):
+                raise ValueError
+            addresses.add(addr)
+            stream = _stream(inbound=False, host="", path="", mode="", transport="tcp",
+                             sni=q["sni"][0], fingerprint=q.get("fp", ["firefox"])[0],
+                             public_key=q["pbk"][0], short_id=q["sid"][0])
+        except (ValueError, KeyError, TypeError):
+            raise FleetError(f"slot {slot} needs a distinct public IPv4 VLESS/REALITY TCP exit") from None
+        tag = unquote(u.fragment).rsplit("-", 1)[0] or f"exit-{slot}"
+        if not all(c.isalnum() or c in "-_." for c in tag):
+            tag = f"exit-{slot}"
+        configs.append({
+            "log": {"access": "none", "loglevel": "warning"},
+            "inbounds": [{"listen": "127.0.0.1", "port": 10800 + slot, "protocol": "socks",
+                          "settings": {"auth": "noauth", "udp": True, "ip": "127.0.0.1"}}],
+            "outbounds": [{"tag": tag, "protocol": "vless", "streamSettings": stream,
+                           "settings": {"vnext": [{"address": str(addr), "port": u.port,
+                               "users": [{"id": u.username, "encryption": "none",
+                                          "flow": _flow("tcp")}]}]}}],
+        })
+    return dumps({"version": version, "slots": configs})
+
+
 def describe_uri(uri: str) -> dict[str, str]:
     """The fields worth showing before a URI is allowed to reconfigure a router.
 

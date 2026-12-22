@@ -20,7 +20,7 @@ import hashlib
 import shlex
 
 from .config import Inventory
-from .render import client_uris
+from .render import client_uris, xray_slots
 from .state import State
 from .util import FleetError, log, ok, run, step, warn
 
@@ -104,6 +104,24 @@ def resolve_uris(inv: Inventory, state: State,
     return client_uris(inv, state, client)
 
 
+def bridge(inv: Inventory, state: State, *, mode: str = "update",
+           uris: list[str] | None = None) -> bool:
+    """Podkop owns the LAN policy. Only Xray's two loopback slots change."""
+    if inv.router.backend != "xray" or mode not in ("install", "update", "verify"):
+        raise FleetError("invalid bridge operation")
+    payload = xray_slots(resolve_uris(inv, state, uris), inv.router.xray_version)
+    # Include ordering, labels and version. Always verify the live device even on a hit.
+    digest = fingerprint([payload])
+    old = state.data.get("router_fingerprint")
+    step(f"Xray bridge {mode}: checking both exit addresses")
+    _ssh_stdin(inv, payload, "/usr/libexec/fleet-xray-apply " + mode, timeout=210)
+    if mode == "update" and old != digest:
+        state.data["router_fingerprint"] = digest
+        state.save()
+    ok("both Xray paths verified")
+    return old != digest
+
+
 def push(inv: Inventory, state: State, *, force: bool = False,
          uris: list[str] | None = None) -> bool:
     """Send an exit list to the router. Returns True if anything changed.
@@ -129,6 +147,8 @@ def push(inv: Inventory, state: State, *, force: bool = False,
     if not r.enabled or not r.host:
         return False
 
+    if r.backend == "xray":
+        return bridge(inv, state, uris=uris)
     uris = resolve_uris(inv, state, uris)
     if not uris:
         warn("no serving exits — not touching the router "
@@ -215,7 +235,7 @@ def push(inv: Inventory, state: State, *, force: bool = False,
     return True
 
 
-def _ssh_stdin(inv: Inventory, payload: str, remote_cmd: str) -> None:
+def _ssh_stdin(inv: Inventory, payload: str, remote_cmd: str, *, timeout: int = 60) -> None:
     """Feed stdin to a remote command. OpenWrt has no sftp-server, so scp is out."""
     r = inv.router
     base = ["ssh", "-p", str(r.ssh_port), "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
@@ -223,7 +243,7 @@ def _ssh_stdin(inv: Inventory, payload: str, remote_cmd: str) -> None:
     if r.ssh_key:
         import os
         base += ["-i", os.path.expanduser(r.ssh_key)]
-    run(base + [r.host, remote_cmd], check=True, timeout=90, stdin=payload)
+    run(base + [r.host, remote_cmd], check=True, timeout=timeout, stdin=payload)
 
 
 def _verify(inv: Inventory, want_uris: int) -> None:

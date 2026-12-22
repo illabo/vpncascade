@@ -136,7 +136,7 @@ def exit_ceiling(inv: Inventory) -> int:
 
 
 def provision_exit(inv: Inventory, state: State, *, want_provider: str | None = None,
-                   dry_run: bool = False) -> dict[str, Any]:
+                   dry_run: bool = False, previous: dict | None = None) -> dict[str, Any]:
     # Backstop against runaway creation. Checked here because this is the ONE
     # place a paid server comes into existence — ensure_pool, rotate and the
     # re-roll path all funnel through it, so capping here cannot be bypassed by
@@ -160,6 +160,13 @@ def provision_exit(inv: Inventory, state: State, *, want_provider: str | None = 
     region = driver.pick_region(pspec.regions, avoid=in_use_regions)
     name = f"exit-{_slug(pspec.label)}-{region or 'any'}-{keys.node_suffix()}"
     dest, sni = _exit_masking(inv, pspec)
+    # Keep the verified TLS endpoint when rotating an Xray slot on the same provider.
+    # A valid certificate alone cannot establish compatibility with the router client.
+    if previous and previous["provider"] == pspec.name:
+        allowed = pspec.opts.get("reality_sni") or inv.exits.reality_sni
+        if previous["reality_sni"] in (allowed if isinstance(allowed, list) else [allowed]):
+            sni = previous["reality_sni"]
+            dest = f"{sni}:{dest.rsplit(':', 1)[-1]}"
 
     if dry_run:
         log(f"would create {name} at {pspec.name}/{region} masking as {sni}")
@@ -387,15 +394,14 @@ def verify_node(inv: Inventory, node: dict) -> None:
     # REALITY's active-probe defence only works if the masked site is reachable from
     # *this* node. If it is not, probing gets a hang instead of a real certificate —
     # a unique, stable, remotely-testable fingerprint. Worse than no REALITY at all.
-    dest_host, _, dest_port = node["reality_dest"].rpartition(":")
+    hostname = shell_quote(node["reality_sni"])
     probe = ssh_run(
         inv, host,
-        f"timeout 8 openssl s_client -connect {shell_quote(dest_host)}:{dest_port} "
-        f"-servername {shell_quote(node['reality_sni'])} </dev/null 2>&1 | head -30",
+        f"timeout 12 openssl s_client -brief -verify_return_error -verify_hostname {hostname} "
+        f"-connect {shell_quote(node['reality_dest'])} -servername {hostname} </dev/null 2>&1",
         check=False, timeout=60,
     )
-    out = probe.stdout or ""
-    if "CONNECTED" not in out or "Verify return code: 0" not in out:
+    if probe.returncode != 0 or "Verification: OK" not in probe.stdout:
         warn(
             f"{node['name']}: cannot complete a clean TLS handshake to its masking host "
             f"{node['reality_dest']} — REALITY's probe defence will be broken on this node.\n"
@@ -479,7 +485,7 @@ def sync(inv: Inventory, state: State) -> None:
                      "in inventory.toml so fleet pushes to it automatically")
     except FleetError as e:
         fail(f"router push failed: {e}")
-        warn("the exits are fine; the router is still on the previous list")
+        raise
 
 
 # Kept so older call sites and muscle memory keep working.
@@ -546,9 +552,83 @@ def ensure_pool(inv: Inventory, state: State, *, dry_run: bool = False) -> int:
     return created
 
 
+def _check_provider_identity(node: dict) -> None:
+    remote = providers.get(node["provider"], {}).get(node["provider_id"])
+    if (not remote or remote.provider_id != node["provider_id"]
+            or remote.name != node["name"] or remote.ipv4 != node["ipv4"]):
+        raise FleetError(f"provider identity mismatch for {node['name']}, stopping rotation")
+
+
+def _rotate_bridge(inv: Inventory, state: State, node_id: str | None, force: bool) -> None:
+    """One paid attempt. Persist the interlock even if the provider or SSH times out."""
+    serving = state.serving_exits()
+    if state.data.get("pending_rotation") or len(serving) != 2 or len(state.exits) != 2:
+        raise FleetError("unresolved rotation or unexpected pool size, reconcile fleet before retry")
+    if node_id and state.get_exit(node_id) is None:
+        raise FleetError(f"no serving exit named {node_id}")
+    routermod.bridge(inv, state, mode="verify")
+    victim = state.get_exit(node_id) if node_id else max(serving, key=state.age_hours)
+    age = state.age_hours(victim)
+    if not node_id and age < inv.exits.max_age_hours:
+        return
+    since_last = (now() - state.data.get("last_bridge_rotation", 0)) / 3600
+    if not force and min(age, since_last) < inv.exits.min_age_hours:
+        log("bridge rotation cooldown active")
+        return
+
+    _check_provider_identity(victim)
+    label = victim.get("provider_label") or victim["provider"]
+    state.data["pending_rotation"] = victim["id"]
+    state.save()
+    replacement = provision_exit(inv, state, want_provider=label, previous=victim)
+    _switch_bridge(inv, state, victim, replacement)
+
+
+def resume_bridge(inv: Inventory, state: State, candidate: str) -> None:
+    """Retry a rejected candidate without ever invoking the provider create API."""
+    victim = state.get_exit(state.data.get("pending_rotation", ""))
+    replacement = state.get_exit(candidate)
+    serving = state.serving_exits()
+    if (inv.router.backend != "xray" or len(state.exits) != 3 or len(serving) != 2
+            or victim not in serving or replacement not in state.live_exits()
+            or replacement in serving or replacement["provider"] != victim["provider"]):
+        raise FleetError("expected a pending rotation with one idle live candidate on the same provider")
+    routermod.bridge(inv, state, mode="verify")
+    _check_provider_identity(victim)
+    _switch_bridge(inv, state, victim, replacement)
+
+
+def _switch_bridge(inv: Inventory, state: State, victim: dict, replacement: dict) -> None:
+    _check_provider_identity(replacement)
+    serving = state.serving_exits()
+
+    # Render the proposed pair without changing the published subscription.
+    pair = [replacement if n is victim else n for n in serving]
+    client = state.get_client(inv.router.client)
+    uris = [render.client_uri(inv, state, client, n) for n in pair]
+    routermod.bridge(inv, state, uris=uris)
+    state.exits.remove(replacement)
+    state.exits.insert(state.exits.index(victim), replacement)
+    replacement["serving"] = True
+    victim.update(serving=False, status="draining")
+    state.data["last_bridge_rotation"] = now()
+    state.save()
+
+    log(f"draining {victim['name']} for {inv.defaults.drain_seconds}s")
+    time.sleep(inv.defaults.drain_seconds)
+    routermod.bridge(inv, state, mode="verify")
+    _check_provider_identity(victim)
+    retire_exit(inv, state, victim, reason="verified replacement")
+    del state.data["pending_rotation"]
+    state.save()
+    ok(f"{victim['name']} → {replacement['name']}")
+
+
 def rotate(inv: Inventory, state: State, *, node_id: str | None = None,
            force: bool = False) -> None:
     """Make-before-break: stand the replacement up before taking anything down."""
+    if inv.router.backend == "xray":
+        return _rotate_bridge(inv, state, node_id, force)
     if node_id:
         victims = [n for n in state.exits if n["id"] == node_id or n["name"] == node_id]
         if not victims:

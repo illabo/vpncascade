@@ -260,6 +260,7 @@ revive() {
   logger -t fleet-uplink "default route up after ${i}s"
 
   /etc/init.d/fleet-dnsproxy restart
+  if [ -x /etc/init.d/fleet-xray ]; then /etc/init.d/fleet-xray restart; fi
   /etc/init.d/sing-box restart
 
   # Verify, and retry once. sing-box occasionally comes up before the firewall
@@ -275,6 +276,7 @@ revive() {
     n=$((n+1))
     logger -t fleet-uplink "post-restart check failed, retry $n"
     /etc/init.d/fleet-dnsproxy restart
+    if [ -x /etc/init.d/fleet-xray ]; then /etc/init.d/fleet-xray restart; fi
     /etc/init.d/sing-box restart
   done
   logger -t fleet-uplink "STILL UNHEALTHY on $NEW after 2 attempts — look at logread"
