@@ -6,9 +6,15 @@ dir=/etc/fleet-xray
 service=/etc/init.d/fleet-xray
 bin=/usr/bin/fleet-xray
 mode=${1:-update}
-case "$mode" in install|update|verify) ;; *) exit 2;; esac
+case "$mode" in install|update|verify|keep1|keep2) ;; *) exit 2;; esac
 exec 9>/tmp/fleet-xray.lock
-flock -n 9 || { echo "Another Xray update is running" >&2; exit 1; }
+# The local watcher briefly holds the same lock while measuring the pair.
+attempt=0
+while ! flock -n 9; do
+    attempt=$((attempt+1))
+    [ "$attempt" -le 20 ] || { echo "Another Xray update is running" >&2; exit 1; }
+    sleep 1
+done
 work=$(mktemp -d /tmp/fleet-apply.XXXXXX)
 trial=
 changed=
@@ -80,7 +86,7 @@ for i in 1 2; do
         [ "$url" = "socks5://127.0.0.1:$((10800+i))" ] || fail 'Podkop endpoint mismatch'
     fi
     if [ -f "$file" ] && [ "$(sha256sum <"$file")" = "$(sha256sum <"$cfg")" ]; then continue; fi
-    [ "$mode" != verify ] || fail "Slot $i differs from inventory"
+    case "$mode" in verify|keep*) fail "Slot $i differs from inventory";; esac
     "$bin" run -test -config "$cfg" >"$work/check" 2>&1 || fail "Invalid Xray config for slot $i"
     jq '.inbounds[0].port=11809' "$cfg" >"$work/trial.json"
     "$bin" run -config "$work/trial.json" </dev/null >"$work/log" 2>&1 9>&- &
@@ -88,6 +94,15 @@ for i in 1 2; do
     sleep 1
     kill -0 "$trial" 2>/dev/null || fail 'Trial could not start'
     check_ip "$(jq -er '.outbounds[0].settings.vnext[0].address' "$cfg")" 11809
+    # A single successful request previously admitted intermittent paths.
+    for host in www.gstatic.com/generate_204 1.1.1.1/ www.gstatic.com/generate_204 1.1.1.1/; do
+        code=$(curl -q -4s --noproxy '' -x socks5h://127.0.0.1:11809 --max-time 8 \
+            --connect-timeout 6 -o /dev/null -w '%{http_code}' "https://$host") || code=000
+        case "$host:$code" in
+            www.gstatic.com/*:204|1.1.1.1/:200|1.1.1.1/:301|1.1.1.1/:302) ;;
+            *) fail "Candidate $i failed repeated HTTPS checks";;
+        esac
+    done
     stop_trial
     echo "Candidate $i passed HTTPS egress"
     touch "$work/update$i"
@@ -108,14 +123,17 @@ if [ -n "$changed" ]; then
     sleep 3
 fi
 for i in 1 2; do
-    check_ip "$(jq -er '.outbounds[0].settings.vnext[0].address' "$work/slot$i.json")" "$((10800+i))"
     if [ "$mode" != install ]; then
         jq -e --arg tag "main-$i-out" --argjson port "$((10800+i))" '
             .outbounds[] | select(.tag==$tag and .type=="socks" and
             .server=="127.0.0.1" and .server_port==$port and (.version|tostring)=="5")
         ' /etc/sing-box/config.json >/dev/null || fail "Wrong sing-box slot $i"
-        check_live "main-$i-out"
     fi
+    # Always match BOTH files and mappings. A failed victim must not veto its
+    # own replacement. Live verification after cutover still covers both paths.
+    case "$mode:$i" in keep1:2|keep2:1) continue;; esac
+    check_ip "$(jq -er '.outbounds[0].settings.vnext[0].address' "$work/slot$i.json")" "$((10800+i))"
+    if [ "$mode" != install ]; then check_live "main-$i-out"; fi
     echo "Verified exit $i"
 done
 if [ "$mode" != install ]; then
@@ -123,4 +141,13 @@ if [ "$mode" != install ]; then
     nslookup api.ipify.org 127.0.0.43 >/dev/null 2>&1 || fail 'Local DNS failed'
     nft list ruleset | grep -q podkop || fail 'Missing Podkop rules'
 fi
+case "$mode" in
+    keep1|keep2)
+        choice="main-${mode#keep}-out"
+        curl -q --noproxy '*' -fsS --max-time 5 -X PUT -H 'Content-Type: application/json' \
+            -d "{\"name\":\"$choice\"}" "http://$controller/proxies/main-out" >/dev/null
+        [ "$(curl -q --noproxy '*' -fsS --max-time 4 "http://$controller/proxies/main-out" | jq -r .now)" = "$choice" ] ||
+            fail 'Could not select the healthy survivor'
+        ;;
+esac
 committed=yes

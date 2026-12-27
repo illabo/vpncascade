@@ -473,26 +473,72 @@ updates the affected client when a server changes.
    `./bin/fleet router bridge verify` on the Pi. Repeat after reboot.
    Resume the timer only after checking for overdue exits.
 
+### Local exit selection
+
+On Beryl, install these files as root along with the matching
+`fleet-xray-apply` script. The monitor also uses BusyBox `timeout`.
+
+| Source | Destination | Mode |
+| --- | --- | --- |
+| `router/fleet-watch.init` | `/etc/init.d/fleet-watch` | 0755 |
+| `router/fleet-watch.sh` | `/usr/libexec/fleet-watch` | 0700 |
+| `router/fleet-score.jq` | `/usr/libexec/fleet-score.jq` | 0600 |
+
+Run `/etc/init.d/fleet-watch enable` and `/etc/init.d/fleet-watch start`.
+Inspect `jq '.selected, .history[-1]' /tmp/fleet-watch/health.json`.
+After six fresh rounds, set `health_watch = true` under `[router]` on the Pi.
+Run `./bin/fleet router bridge verify` before resuming `fleet.timer`.
+
+Beryl checks the two SOCKS listeners in parallel about once a minute. It tests
+the expected public IPv4 address, a separate HTTPS site, and each sing-box path.
+It alternates between two IP services and two HTTPS targets. Direct HTTPS,
+local DNS and Podkop rules provide controls. The last 12 paired readings live
+in router RAM. An exit change, a clock jump or a long gap resets the history.
+
+The monitor sets `main-out` to a specific exit. A wrong IP or a complete outage
+switches traffic to a clean peer in one round. Partial failures require two
+bad rounds out of three. A switch for speed requires a clean recent record,
+a lead of more than 300 ms and a current path more than 25% slower in four
+of five rounds. The ten-minute hold for speed never blocks fault recovery.
+The dashboard follows the actual selector. The URLTest group's internal
+choice can differ. Changing the selector affects new connections.
+
+To return to stock URLTest, stop and disable the monitor, set
+`health_watch = false` on the Pi and select `main-urltest-out` under
+`main-out` through the local controller. Stopping the monitor alone leaves
+the last selection in place.
+
 ### Rotation and recovery
 
-The timer verifies both HTTPS egress IPs, sing-box paths, direct connectivity,
-DNS and Podkop rules. A healthy pool can rotate its oldest overdue exit once
-per invocation. The pool-wide cooldown uses `min_age_hours`. A replacement
-keeps its predecessor's verified TLS hostname if the provider still allows it.
-A candidate must pass an isolated HTTPS check before its live slot changes.
-A failed live check restores the prior files. After the drain interval the Pi verifies the
-new pair again and checks the old server's provider identity before deletion.
+With monitoring enabled, each scheduled run considers up to ten recent paired
+rounds. A health fault takes precedence over age. Three failed rounds across
+at least two destinations, or five rounds at 3.5 seconds or more and at least
+twice the peer delay across both HTTPS targets, qualify for replacement.
+A fault must still be recent and the peer stable. HTTP status errors alone,
+local listener failures, shared failures, missing measurements and unhealthy
+controls do not justify a purchase. Age-based maintenance requires a healthy
+pair. With monitoring disabled, both paths must pass the original preflight.
 
-A failed preflight leaves the pool in place. A failure after provisioning
-starts leaves a `pending_rotation` marker and can leave an extra billable server.
-The bridge timer stops spending in this state. It skips generic orphan reaping,
-pool top-ups and health-triggered rerolls. Inspect the provider listing, Pi
-state, `state/cron.log` and the two actual egress IPs before intervening.
-If both original slots still match and the replacement is live but idle, correct
-the failure and run `./bin/fleet rotate --resume CANDIDATE` with its exact name.
-This repeats the checks and switch without creating another server. Never
-delete a server still in use. With the timer stopped and no fleet commands
-running, reconcile the provider and Pi to two serving exits. If necessary use
-`./bin/fleet router push` to restore the chosen pair from the reconciled state.
-Verify both paths before clearing the pending marker and resuming the timer.
+Only one server can be created per pass. The minimum age and the pool-wide
+cooldown use `min_age_hours`. A same-provider replacement keeps the verified
+TLS hostname if allowed. If both exits share a provider, the next rotation
+prefers an unused provider. Before rotation the Pi verifies the surviving
+path and both slot mappings. It selects the survivor before changing the
+other slot. The candidate must pass an isolated IP check and four HTTPS
+requests. Failed live checks restore the previous files. After the drain,
+the Pi verifies both paths again and checks provider identity before deletion.
+
+A `pending_rotation` marker blocks further purchases. For a known live
+candidate the monitored timer can retry the same change. After three rejected
+trials it can retire the idle candidate only after reconfirming the original
+pair's mappings and the survivor. An interrupted drain requires a stable new
+pair before retirement. Unknown provider outcomes or inconsistent state
+require review. Inspect the provider listing, Pi state, `state/cron.log`
+and both actual egress IPs. Avoid manual reaping while reconciling.
+
+If both original slots still match and the replacement is live but idle,
+`./bin/fleet rotate --resume CANDIDATE` repeats the checks and switch without
+creating another server. For other cases stop the timer and confirm there
+are no active commands before reconciling provider and Pi state. Verify both
+paths before clearing any unresolved marker and resuming the timer.
 A firmware replacement may require reinstalling the router files.

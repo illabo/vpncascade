@@ -107,18 +107,18 @@ def resolve_uris(inv: Inventory, state: State,
 def bridge(inv: Inventory, state: State, *, mode: str = "update",
            uris: list[str] | None = None) -> bool:
     """Podkop owns the LAN policy. Only Xray's two loopback slots change."""
-    if inv.router.backend != "xray" or mode not in ("install", "update", "verify"):
+    if inv.router.backend != "xray" or mode not in ("install", "update", "verify", "keep1", "keep2"):
         raise FleetError("invalid bridge operation")
     payload = xray_slots(resolve_uris(inv, state, uris), inv.router.xray_version)
     # Include ordering, labels and version. Always verify the live device even on a hit.
     digest = fingerprint([payload])
     old = state.data.get("router_fingerprint")
-    step(f"Xray bridge {mode}: checking both exit addresses")
-    _ssh_stdin(inv, payload, "/usr/libexec/fleet-xray-apply " + mode, timeout=210)
+    step(f"Xray bridge {mode}")
+    _ssh_stdin(inv, payload, "/usr/libexec/fleet-xray-apply " + mode, timeout=300)
     if mode == "update" and old != digest:
         state.data["router_fingerprint"] = digest
         state.save()
-    ok("both Xray paths verified")
+    ok("surviving Xray path verified and selected" if mode.startswith("keep") else "both Xray paths verified")
     return old != digest
 
 

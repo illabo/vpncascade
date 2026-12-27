@@ -28,7 +28,10 @@ class ApplyTest(unittest.TestCase):
             "uci": "echo socks5://127.0.0.1:10801 socks5://127.0.0.1:10802",
             "sleep": "/bin/sleep 0.05",
             "curl": """case "$*" in
+                *11809*generate_204*) echo 204;;
+                *11809*1.1.1.1/*) echo 301;;
                 *11809*) echo 9.9.9.9;;
+                *main-out*) echo '{"now":"main-1-out"}';;
                 *10801*) echo 9.9.9.9;;
                 *10802*) echo 8.8.8.8;;
                 *main-2-out*) [ -z "$FAIL_SECOND" ] || exit 1; echo '{"delay":2}';;
@@ -66,6 +69,13 @@ class ApplyTest(unittest.TestCase):
         self.assertIn("Restoring previous", result.stderr)
         self.assertEqual(slot.read_bytes(), original)
         self.assertEqual((self.root / "reloads").read_text().splitlines(), ["reload", "reload"])
+
+    def test_preflight_requires_only_survivor_but_checks_both_files(self):
+        self.assertEqual(self.apply("update").returncode, 0)
+        self.assertEqual(self.apply("keep1", "yes").returncode, 0)
+        self.assertNotEqual(self.apply("keep2", "yes").returncode, 0)
+        (self.root / "slots/slot2.json").write_text("{}")
+        self.assertNotEqual(self.apply("keep1").returncode, 0)
 
     def test_verify_is_read_only_and_update_is_idempotent(self):
         result = self.apply("verify")

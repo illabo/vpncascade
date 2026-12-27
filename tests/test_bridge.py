@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from fleet import cli, config, ops, render, router
+from fleet import bridge_health, cli, config, ops, render, router
 from fleet.state import State
 from fleet.util import FleetError, now
 from orchestrator import router_stats
@@ -115,6 +115,87 @@ class BridgeTest(unittest.TestCase):
         for uris in ([a], [a, a], [a, b.replace("security=reality", "security=none")]):
             with self.assertRaises(FleetError):
                 render.xray_slots(uris, "version")
+
+    def monitored(self, replace):
+        self.inv.router.health_watch = True
+        rd = self.mock(bridge_health, "read")
+        rd.return_value = bridge_health.Verdict(replace is None, replace, "test")
+
+    def test_health_beats_age_but_obeys_cooldown(self):
+        self.monitored(0)
+        self.state.exits[0]["created_at"] = now() - 9*3600
+        self.state.data["last_bridge_rotation"] = now() - 120
+        cli.cmd_cron(None)
+        self.create.assert_not_called()
+        self.state.data["last_bridge_rotation"] = 0
+        cli.cmd_cron(None)
+        self.assertEqual(self.serving(), ["new", "oldest"])
+        self.assertEqual(self.ssh.call_args_list[0].args[2].split()[-1], "keep2")
+
+    def test_ambiguous_create_stays_blocked(self):
+        self.monitored(0)
+        self.create.side_effect = FleetError("timeout")
+        for _ in range(2):
+            with self.assertRaises(FleetError):
+                cli.cmd_cron(None)
+        self.create.assert_called_once()
+
+    def test_same_provider_pool_recovers_diversity(self):
+        self.monitored(None)
+        self.state.exits[1]["provider"] = "first"
+        self.inv.exits.providers = [config.ProviderSpec(n, n) for n in ("first", "other")]
+        cli.cmd_cron(None)
+        self.assertEqual(self.create.call_args.kwargs["want_provider"], "other")
+
+    def test_automatic_retry_without_second_purchase(self):
+        self.monitored(1)
+        self.ssh.side_effect = [None, None, FleetError("trial failed")]
+        with self.assertRaises(FleetError):
+            cli.cmd_cron(None)
+        self.assertEqual(self.serving(), ["first", "oldest"])
+        self.ssh.side_effect = None
+        cli.cmd_cron(None)
+        self.assertEqual(self.serving(), ["first", "new"])
+        self.create.assert_called_once()
+        self.retire.assert_called_once()
+
+    def test_repeated_trial_failure_retires_only_idle_candidate(self):
+        self.monitored(1)
+        def reject(inv, payload, cmd, **kw):
+            if cmd.endswith(" update"):
+                raise FleetError("failed trial")
+        self.ssh.side_effect = reject
+        for _ in range(3):
+            with self.assertRaises(FleetError):
+                cli.cmd_cron(None)
+        cli.cmd_cron(None)
+        cli.cmd_cron(None)
+        self.assertEqual(self.serving(), ["first", "oldest"])
+        self.assertEqual(self.retire.call_args.args[2]["id"], "new")
+        self.create.assert_called_once()
+
+    def test_drain_retry_requires_stable_pair(self):
+        self.monitored(None)
+        self.ssh.side_effect = [None, None, None, FleetError("drain failed")]
+        with self.assertRaises(FleetError):
+            cli.cmd_cron(None)
+        self.ssh.side_effect = None
+        bridge_health.read.return_value = bridge_health.Verdict(False, 0, "fault")
+        with self.assertRaises(FleetError):
+            cli.cmd_cron(None)
+        self.retire.assert_not_called()
+        bridge_health.read.return_value = bridge_health.Verdict(True, None, "ok")
+        cli.cmd_cron(None)
+        self.retire.assert_called_once()
+        self.create.assert_called_once()
+        self.assertEqual(self.serving(), ["first", "new"])
+
+    def test_dashboard_pin_overrides_urltest(self):
+        self.mock(router_stats, "_get_json").side_effect = [{"proxies": {
+            "main-out": {"type": "Selector", "now": "main-1-out"},
+            "main-urltest-out": {"type": "URLTest", "now": "main-2-out"}
+        }}, {}]
+        self.assertEqual(router_stats.clash_snapshot("test")["selected"], "main-1-out")
 
     def test_dashboard_slots(self):
         self.mock(router_stats, "_get_json").side_effect = [{"proxies": {

@@ -85,12 +85,14 @@ def clash_snapshot(base: str) -> dict:
         })
     out["exits"].sort(key=lambda e: e["name"])
 
-    # Which one the urltest actually chose. `now` on the urltest node is the answer;
-    # the selector above it just points at the urltest.
-    for name, v in p.items():
-        if v.get("type") == "URLTest" and v.get("now"):
-            out["selected"] = v["now"]
-            break
+    # A direct pin overrides URLTest. Its cached winner can be a different exit.
+    selected = p.get("main-out", {}).get("now")
+    if selected and p.get(selected, {}).get("type") == "URLTest":
+        selected = p[selected].get("now")
+    if not selected:
+        selected = next((v["now"] for v in p.values()
+                         if v.get("type") == "URLTest" and v.get("now")), "")
+    out["selected"] = selected
 
     conns = _get_json(f"{base}/connections") or {}
     rows = conns.get("connections") or []

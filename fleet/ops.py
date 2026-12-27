@@ -7,7 +7,7 @@ import time
 from typing import Any
 
 from . import asn as asnmod
-from . import keys, providers, render
+from . import bridge_health, keys, providers, render
 from . import router as routermod
 from .config import Inventory, ProviderSpec
 from .deploy import (
@@ -559,29 +559,98 @@ def _check_provider_identity(node: dict) -> None:
         raise FleetError(f"provider identity mismatch for {node['name']}, stopping rotation")
 
 
+def _bridge_guard(inv: Inventory, state: State, victim: dict) -> None:
+    # The failed path cannot veto its own replacement. The survivor, both slot
+    # identities, DNS, rules and direct control must still pass on the router.
+    mode = "verify"
+    if inv.router.health_watch:
+        mode = "keep2" if state.serving_exits()[0] is victim else "keep1"
+    routermod.bridge(inv, state, mode=mode)
+
+
 def _rotate_bridge(inv: Inventory, state: State, node_id: str | None, force: bool) -> None:
-    """One paid attempt. Persist the interlock even if the provider or SSH times out."""
+    """At most one create. An interrupted operation is recovered separately."""
     serving = state.serving_exits()
+    if (inv.router.health_watch and not node_id and state.data.get("pending_rotation")
+            and state.data.get("bridge_candidate")):
+        _recover_bridge(inv, state)
+        return
     if state.data.get("pending_rotation") or len(serving) != 2 or len(state.exits) != 2:
         raise FleetError("unresolved rotation or unexpected pool size, reconcile fleet before retry")
-    if node_id and state.get_exit(node_id) is None:
-        raise FleetError(f"no serving exit named {node_id}")
-    routermod.bridge(inv, state, mode="verify")
     victim = state.get_exit(node_id) if node_id else max(serving, key=state.age_hours)
+    if victim is None:
+        raise FleetError(f"no serving exit named {node_id}")
+    unhealthy = False
+    if inv.router.health_watch:
+        verdict = bridge_health.read(inv, state)
+        log(verdict.reason)
+        if verdict.replace is not None:
+            if node_id and victim is not serving[verdict.replace]:
+                raise FleetError("cannot rotate the only stable exit")
+            victim = serving[verdict.replace]
+            unhealthy = True
+        elif not verdict.healthy:
+            raise FleetError(verdict.reason)
+    else:
+        routermod.bridge(inv, state, mode="verify")
+
     age = state.age_hours(victim)
-    if not node_id and age < inv.exits.max_age_hours:
+    if not node_id and not unhealthy and age < inv.exits.max_age_hours:
         return
-    since_last = (now() - state.data.get("last_bridge_rotation", 0)) / 3600
-    if not force and min(age, since_last) < inv.exits.min_age_hours:
+    last = max(state.data.get("last_bridge_rotation", 0), state.data.get("last_bridge_attempt", 0))
+    if not force and min(age, (now() - last) / 3600) < inv.exits.min_age_hours:
         log("bridge rotation cooldown active")
         return
 
+    if inv.router.health_watch:
+        _bridge_guard(inv, state, victim)
     _check_provider_identity(victim)
     label = victim.get("provider_label") or victim["provider"]
+    if inv.router.health_watch and serving[0]["provider"] == serving[1]["provider"]:
+        # After an emergency switch both slots may share a provider. Restore
+        # diversity on the next normal purchase, without an extra purchase.
+        label = choose_provider(inv, state).label
     state.data["pending_rotation"] = victim["id"]
+    state.data["last_bridge_attempt"] = now()
     state.save()
     replacement = provision_exit(inv, state, want_provider=label, previous=victim)
+    if inv.router.health_watch:
+        state.data["bridge_candidate"] = replacement["id"]
+        state.data["bridge_trials"] = 0
+        state.save()
     _switch_bridge(inv, state, victim, replacement)
+
+
+def _recover_bridge(inv: Inventory, state: State) -> None:
+    """Retry only a recorded candidate. Never create in a recovery pass."""
+    old = state.get_exit(state.data["pending_rotation"])
+    new = state.get_exit(state.data["bridge_candidate"])
+    serving = state.serving_exits()
+    if (not old or not new or old is new or len(state.exits) != 3 or len(serving) != 2
+            or new not in state.live_exits()):
+        raise FleetError("ambiguous bridge recovery, reconcile fleet")
+    if old.get("status") == "draining" and not old.get("serving") and new in serving:
+        if now() - state.data["last_bridge_rotation"] < inv.defaults.drain_seconds:
+            return
+        if not bridge_health.read(inv, state).healthy:
+            raise FleetError("new pair has not stabilized, keeping previous server")
+        _finish_bridge(inv, state, old, new)
+        return
+    if old not in serving or new.get("serving"):
+        raise FleetError("unexpected pending pair, reconcile fleet")
+    verdict = bridge_health.read(inv, state)
+    if not verdict.healthy and verdict.replace != serving.index(old):
+        raise FleetError("pending replacement has no stable survivor, holding")
+    _bridge_guard(inv, state, old)
+    _check_provider_identity(old)
+    if state.data.get("bridge_trials", 0) >= 3:
+        # Router just proved it still has both original configs. Never retire
+        # on an ambiguous SSH failure or a mismatch between Pi and router.
+        _check_provider_identity(new)
+        retire_exit(inv, state, new, reason="idle candidate failed three trials")
+        _clear_pending(state)
+        return
+    _switch_bridge(inv, state, old, new)
 
 
 def resume_bridge(inv: Inventory, state: State, candidate: str) -> None:
@@ -591,9 +660,10 @@ def resume_bridge(inv: Inventory, state: State, candidate: str) -> None:
     serving = state.serving_exits()
     if (inv.router.backend != "xray" or len(state.exits) != 3 or len(serving) != 2
             or victim not in serving or replacement not in state.live_exits()
-            or replacement in serving or replacement["provider"] != victim["provider"]):
-        raise FleetError("expected a pending rotation with one idle live candidate on the same provider")
-    routermod.bridge(inv, state, mode="verify")
+            or replacement in serving or (replacement["provider"] != victim["provider"]
+                                           and candidate != state.data.get("bridge_candidate"))):
+        raise FleetError("expected a pending rotation with one idle live candidate")
+    _bridge_guard(inv, state, victim)
     _check_provider_identity(victim)
     _switch_bridge(inv, state, victim, replacement)
 
@@ -601,8 +671,11 @@ def resume_bridge(inv: Inventory, state: State, candidate: str) -> None:
 def _switch_bridge(inv: Inventory, state: State, victim: dict, replacement: dict) -> None:
     _check_provider_identity(replacement)
     serving = state.serving_exits()
-
-    # Render the proposed pair without changing the published subscription.
+    # The first check may now be several minutes old after provisioning.
+    if inv.router.health_watch:
+        _bridge_guard(inv, state, victim)
+        state.data["bridge_trials"] = state.data.get("bridge_trials", 0) + 1
+        state.save()
     pair = [replacement if n is victim else n for n in serving]
     client = state.get_client(inv.router.client)
     uris = [render.client_uri(inv, state, client, n) for n in pair]
@@ -616,11 +689,20 @@ def _switch_bridge(inv: Inventory, state: State, victim: dict, replacement: dict
 
     log(f"draining {victim['name']} for {inv.defaults.drain_seconds}s")
     time.sleep(inv.defaults.drain_seconds)
+    _finish_bridge(inv, state, victim, replacement)
+
+
+def _clear_pending(state: State) -> None:
+    for key in ("pending_rotation", "bridge_candidate", "bridge_trials"):
+        state.data.pop(key, None)
+    state.save()
+
+
+def _finish_bridge(inv: Inventory, state: State, victim: dict, replacement: dict) -> None:
     routermod.bridge(inv, state, mode="verify")
     _check_provider_identity(victim)
     retire_exit(inv, state, victim, reason="verified replacement")
-    del state.data["pending_rotation"]
-    state.save()
+    _clear_pending(state)
     ok(f"{victim['name']} → {replacement['name']}")
 
 

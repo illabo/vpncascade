@@ -188,6 +188,7 @@ class RouterSpec:
     #: machine happens to run `fleet`, so running it from a laptop would quietly
     #: take the laptop out of the tunnel instead of the orchestrator.
     orchestrator_ip: str = ""
+    health_watch: bool = False
     backend: str = "podkop"
     xray_version: str = ""
 
@@ -357,6 +358,7 @@ def load(path: str | None = None) -> Inventory:
 
     rt = raw.get("router", {})
     router = RouterSpec(
+        health_watch=rt.get("health_watch", False),
         backend=_typed(rt, "backend", "podkop", str),
         xray_version=_typed(rt, "xray_version", "", str),
         enabled=bool(rt.get("enabled", bool(rt.get("host")))),
@@ -382,6 +384,8 @@ def load(path: str | None = None) -> Inventory:
 
 def _validate(inv: Inventory) -> None:
     problems = []
+    if type(inv.router.health_watch) is not bool or (inv.router.health_watch and inv.router.backend != "xray"):
+        problems.append("router.health_watch requires a boolean and the Xray backend when enabled")
     if inv.router.backend not in ("podkop", "xray"):
         problems.append("router.backend must be podkop or xray")
     if inv.router.backend == "xray":
