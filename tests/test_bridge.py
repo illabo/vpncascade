@@ -147,6 +147,58 @@ class BridgeTest(unittest.TestCase):
         cli.cmd_cron(None)
         self.assertEqual(self.create.call_args.kwargs["want_provider"], "other")
 
+    def test_strikes_survive_cooldown_without_counting_same_window_twice(self):
+        self.monitored(0)
+        self.inv.exits.providers = [config.ProviderSpec(n, n) for n in ("first", "oldest")]
+        self.state.data["last_bridge_rotation"] = now()
+        cli.cmd_cron(None)
+        cli.cmd_cron(None)
+        hits = self.state.data["bridge_faults"]["first"]
+        self.assertEqual(len(hits), 1)
+        self.create.assert_not_called()
+        hits[0] -= 16 * 60
+        self.state.data["last_bridge_rotation"] = 0
+        cli.cmd_cron(None)
+        self.assertEqual(self.create.call_args.kwargs["want_provider"], "oldest")
+        restored = State(self.inv.state_path)
+        self.assertEqual(ops._bridge_penalties(restored, None), {"first"})
+        with patch.object(ops, "now", return_value=now() + 86401):
+            self.assertFalse(ops._bridge_penalties(restored, None))
+
+    def test_healthy_age_rotation_waits_instead_of_stacking(self):
+        self.monitored(None)
+        self.inv.exits.providers = [config.ProviderSpec(n, n) for n in ("first", "oldest")]
+        self.state.data["bridge_faults"] = {"oldest": [now()-1800, now()-60]}
+        cli.cmd_cron(None)
+        self.create.assert_not_called()
+        self.ssh.assert_not_called()
+        self.inv.exits.providers.append(config.ProviderSpec("third", "third"))
+        cli.cmd_cron(None)
+        self.assertEqual(self.create.call_args.kwargs["want_provider"], "third")
+
+    def test_recycled_ip_requires_two_trials_with_no_extra_create(self):
+        self.monitored(1)
+        self.state.data["bridge_retired"] = {"9.9.9.9": now()+86400}
+        cli.cmd_cron(None)
+        self.assertEqual(self.serving(), ["first", "oldest"])
+        self.assertEqual(self.ssh.call_args.args[2].split()[-1], "trial")
+        self.assertNotIn("router_fingerprint", self.state.data)
+        self.retire.assert_not_called()
+        self.state = State(self.inv.state_path)
+        ops.rotate(self.inv, self.state)
+        self.assertEqual(self.serving(), ["first", "oldest"])
+        self.state.get_exit("new")["bridge_trial_passed"] -= 601
+        ops.rotate(self.inv, self.state)
+        self.assertEqual(self.serving(), ["first", "new"])
+        self.create.assert_called_once()
+        self.retire.assert_called_once()
+
+    def test_expired_ip_does_not_delay_update(self):
+        self.monitored(1)
+        self.state.data["bridge_retired"] = {"9.9.9.9": now()-1}
+        cli.cmd_cron(None)
+        self.assertEqual(self.serving(), ["first", "new"])
+
     def test_automatic_retry_without_second_purchase(self):
         self.monitored(1)
         self.ssh.side_effect = [None, None, FleetError("trial failed")]

@@ -6,7 +6,7 @@ dir=/etc/fleet-xray
 service=/etc/init.d/fleet-xray
 bin=/usr/bin/fleet-xray
 mode=${1:-update}
-case "$mode" in install|update|verify|keep1|keep2) ;; *) exit 2;; esac
+case "$mode" in install|update|trial|verify|keep1|keep2) ;; *) exit 2;; esac
 exec 9>/tmp/fleet-xray.lock
 # The local watcher briefly holds the same lock while measuring the pair.
 attempt=0
@@ -107,6 +107,11 @@ for i in 1 2; do
     echo "Candidate $i passed HTTPS egress"
     touch "$work/update$i"
 done
+
+if [ "$mode" = trial ]; then
+    [ -f "$work/update1" ] || [ -f "$work/update2" ] || fail 'No candidate to test'
+    exit 0
+fi
 
 for i in 1 2; do
     [ -f "$work/update$i" ] || continue

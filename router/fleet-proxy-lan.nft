@@ -1,0 +1,4 @@
+# fw4 ruleset-post. Return to the regular input policy only for LAN TCP
+# already assigned to Podkop's transparent socket. Leave WAN and local
+# router services on the shared SYN limit, even if a packet is marked.
+insert rule inet fw4 syn_flood iifname "br-lan" ip saddr 192.168.8.0/24 meta mark & 0x00100000 == 0x00100000 meta l4proto tcp socket transparent 1 counter return comment "fleet-proxy-lan"

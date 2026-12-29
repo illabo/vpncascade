@@ -3,9 +3,13 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import unittest
+from unittest.mock import patch
 
+from fleet import config, ops
 from fleet.bridge_health import assess
+from fleet.state import State
 from fleet.util import FleetError
 
 
@@ -17,6 +21,27 @@ def sample():
 
 
 class HealthTest(unittest.TestCase):
+    def test_retirement_tracks_only_confirmed_destruction_and_prunes_old_ips(self):
+        with tempfile.TemporaryDirectory() as root:
+            inv = config.Inventory(config.Defaults(), config.EntrySpec(), config.ExitPolicy(),
+                                   [], root, "inventory.toml",
+                                   router=config.RouterSpec(backend="xray", health_watch=True))
+            state = State(inv.state_path)
+            node = dict(id="old", name="old", provider="example", provider_id="test",
+                        ipv4="192.0.2.1", serving=False, status="draining")
+            state.add_exit(node)
+            state.data["bridge_retired"] = {"192.0.2.2": 1}
+            with patch.object(ops, "now", return_value=2000), patch.object(ops, "unpin_host_key"), \
+                    patch.object(ops.providers, "get") as driver:
+                driver.return_value.destroy.side_effect = FleetError("unavailable")
+                with self.assertRaises(FleetError):
+                    ops.retire_exit(inv, state, node)
+                self.assertNotIn(node["ipv4"], State(inv.state_path).data["bridge_retired"])
+                driver.return_value.destroy.side_effect = None
+                ops.retire_exit(inv, state, node)
+            self.assertEqual(State(inv.state_path).data["bridge_retired"],
+                             {"192.0.2.1": 2000 + 72 * 3600})
+
     def check(self, data):
         return assess(data, ["a", "b"], 10500)
 

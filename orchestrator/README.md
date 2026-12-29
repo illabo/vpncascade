@@ -269,3 +269,62 @@ tests/t11_dns_integrity.sh 127.0.0.1:10808
 That test exists because DNS interception is **silent** — you query Cloudflare, the
 state answers, and nothing in any client tells you. It is the one failure in this
 system you cannot notice by using the internet normally.
+
+## Beryl network diagnostics
+
+The optional Pi service uses the existing fleet user's SSH key and pinned
+router host key. It opens no listener. Install from the Pi checkout as that
+user after verifying passwordless SSH to the router. Adjust the SSH target
+and installation directory to match the site.
+
+```sh
+sed -e "s/@FLEET_USER@/$(id -un)/g" -e 's/@ROUTER@/root@192.168.8.1/g' \
+    orchestrator/fleet-router-log.service.in | sudo tee /etc/systemd/system/fleet-router-log.service >/dev/null
+sudo systemctl daemon-reload
+sudo systemctl enable --now fleet-router-log
+tail /var/log/fleet-router/events.log
+```
+
+The private directory holds up to five 4 MiB event logs and four 256 KiB
+crash logs. Each reconnect replays up to 256 recent router messages. Compare
+the embedded router timestamp to distinguish repeats. Saved crashes are
+deduplicated by digest. Disable with `sudo systemctl disable --now fleet-router-log`.
+
+On the GL-MT3000 with fw4, the optional `router/fleet-proxy-lan.nft` goes
+in `/usr/share/nftables.d/ruleset-post/90-fleet-proxy-lan.nft`. Verify
+the LAN interface, source prefix, Podkop mark and transparent socket support
+before installation. Run `fw4 check` and check the first rule and counters
+in `nft list chain inet fw4 syn_flood` after applying. Recheck after firmware
+upgrades. To undo, move the include outside the directory and remove only
+the rule tagged `fleet-proxy-lan` by its handle, or reload fw4.
+
+### Repeater settings and recovery
+
+The tested 2.4 GHz setup uses MikroTik `wlan1` at `frequency=2442` (channel 7)
+with `channel-width=20mhz`. Beryl uses `wireless.radio0.htmode=HE20` and
+follows the upstream channel. Its 5 GHz radio is independent. Channel 7 is
+site-specific. Automatic selection moved the first trial to channel 11,
+where latency rose and the management session dropped.
+
+Before changing the uplink, arm a one-time MikroTik scheduler job to restore
+the previous frequency and width. Use a separate timer on the wired Pi to
+restore Beryl's previous width over SSH. The original values here were
+`auto`, `20/40mhz-Ce` and `HE40`. Check the deadlines on both devices.
+Verify both operational widths, gateway packet loss, direct HTTPS and the
+selected exit's public IP twice before committing the Beryl setting and
+removing both timers. The fleet timer does not configure either radio.
+
+## Watched Xray rotations
+
+Deploy the router helper with support for `trial` before updating the Pi.
+Two provider-specific bad health windows at least 15 minutes apart within
+a day deprioritize that provider for 24 hours after its last recorded fault.
+Shared failures and a single bad probe do not count. A healthy age rotation
+can wait to preserve diversity. A failing path can temporarily use the
+survivor's provider if no other unpenalized choice exists. Existing purchase
+cooldowns and the one-create limit still apply.
+
+For 72 hours after retirement, a recycled IP must pass an isolated trial,
+then pass the normal checks again on a later run at least ten minutes later.
+The same paid candidate stays pending between checks. The trial leaves both
+live slots in place. The normal preflight selects the healthy survivor.

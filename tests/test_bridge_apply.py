@@ -61,6 +61,15 @@ class ApplyTest(unittest.TestCase):
                               env=dict(os.environ, PATH=str(self.root)+":"+os.environ["PATH"],
                                        FAIL_SECOND=fail))
 
+    def test_probation_has_no_live_side_effects(self):
+        slot = self.root / "slots/slot1.json"
+        original = slot.read_bytes()
+        result = self.apply("trial")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Candidate 1 passed", result.stdout)
+        self.assertEqual(slot.read_bytes(), original)
+        self.assertFalse((self.root / "reloads").exists())
+
     def test_failed_live_check_rolls_back_file_and_reloads(self):
         slot = self.root / "slots/slot1.json"
         original = slot.read_bytes()

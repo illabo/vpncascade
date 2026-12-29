@@ -1,0 +1,22 @@
+[Unit]
+Description=Retain filtered Beryl network events and kernel crashes over SSH
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=@FLEET_USER@
+ExecStart=/usr/bin/python3 -IB /opt/vpncascade/orchestrator/router_log.py @ROUTER@
+LogsDirectory=fleet-router
+LogsDirectoryMode=0700
+UMask=0077
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

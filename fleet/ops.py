@@ -32,7 +32,8 @@ class UnreachableExit(FleetError):
 
 # ------------------------------------------------------------------ selection
 
-def choose_provider(inv: Inventory, state: State, want: str | None = None) -> ProviderSpec:
+def choose_provider(inv: Inventory, state: State, want: str | None = None, *,
+                    avoid: set[str] | None = None) -> ProviderSpec:
     """Pick where the next exit goes.
 
     Diversity is not a preference here, it is the defence: RKN sweeps at AS
@@ -65,8 +66,10 @@ def choose_provider(inv: Inventory, state: State, want: str | None = None) -> Pr
     def clean(p: ProviderSpec) -> bool:
         return not (set(known.get(p.label, [])) & in_use_asns)
 
-    unused = [p for p in inv.exits.providers if p.label not in in_use_names]
-    for tier in ([p for p in unused if clean(p)], unused, list(inv.exits.providers)):
+    eligible = [p for p in inv.exits.providers if not avoid or p.label not in avoid]
+    eligible = eligible or list(inv.exits.providers)
+    unused = [p for p in eligible if p.label not in in_use_names]
+    for tier in ([p for p in unused if clean(p)], unused, eligible):
         if tier:
             pool: list[ProviderSpec] = []
             for p in tier:
@@ -520,6 +523,13 @@ def retire_exit(inv: Inventory, state: State, node: dict, *, reason: str = "",
         raise
 
     if node.get("ipv4"):
+        if inv.router.health_watch:
+            recent = state.data.get("bridge_retired", {})
+            timestamp = now()
+            state.data["bridge_retired"] = {
+                ip: until for ip, until in recent.items() if until > timestamp
+            }
+            state.data["bridge_retired"][node["ipv4"]] = timestamp + 72 * 3600
         unpin_host_key(inv, node["ipv4"], inv.defaults.ssh_port)
     state.drop_exit(node["id"])
     state.save()
@@ -568,6 +578,22 @@ def _bridge_guard(inv: Inventory, state: State, victim: dict) -> None:
     routermod.bridge(inv, state, mode=mode)
 
 
+def _bridge_penalties(state: State, failed: dict | None) -> set[str]:
+    """Two independent bad windows in a day. Re-reading a sample cannot add a strike."""
+    timestamp = now()
+    history = state.data.get("bridge_faults", {})
+    if failed:
+        label = failed.get("provider_label") or failed["provider"]
+        hits = history.get(label, [])
+        if not hits or timestamp - hits[-1] >= 15 * 60:
+            history[label] = hits[-1:] + [timestamp]
+            state.data["bridge_faults"] = history
+            state.save()  # Includes faults observed during the purchase cooldown.
+    return {label for label, hits in history.items()
+            if len(hits) == 2 and hits[-1] - hits[0] <= 86400
+            and 0 <= timestamp - hits[-1] < 86400}
+
+
 def _rotate_bridge(inv: Inventory, state: State, node_id: str | None, force: bool) -> None:
     """At most one create. An interrupted operation is recovered separately."""
     serving = state.serving_exits()
@@ -581,6 +607,7 @@ def _rotate_bridge(inv: Inventory, state: State, node_id: str | None, force: boo
     if victim is None:
         raise FleetError(f"no serving exit named {node_id}")
     unhealthy = False
+    avoid = set()
     if inv.router.health_watch:
         verdict = bridge_health.read(inv, state)
         log(verdict.reason)
@@ -591,6 +618,7 @@ def _rotate_bridge(inv: Inventory, state: State, node_id: str | None, force: boo
             unhealthy = True
         elif not verdict.healthy:
             raise FleetError(verdict.reason)
+        avoid = _bridge_penalties(state, victim if unhealthy else None)
     else:
         routermod.bridge(inv, state, mode="verify")
 
@@ -602,14 +630,23 @@ def _rotate_bridge(inv: Inventory, state: State, node_id: str | None, force: boo
         log("bridge rotation cooldown active")
         return
 
+    label = victim.get("provider_label") or victim["provider"]
     if inv.router.health_watch:
+        survivor = next(n for n in serving if n is not victim)
+        other = survivor.get("provider_label") or survivor["provider"]
+        if label in avoid or label == other:
+            choice = choose_provider(inv, state, avoid=avoid)
+            # Only duplicate a provider to recover a faulty path. An ordinary
+            # age rotation can wait for the temporary penalty to expire.
+            if (not unhealthy and not node_id and label != other and choice.label == other
+                    and label in avoid and other not in avoid):
+                log(f"deferring age rotation to preserve diversity during {label} penalty")
+                return
+            label = choice.label
+        if avoid:
+            log(f"temporary provider penalties: {', '.join(sorted(avoid))}, selected {label}")
         _bridge_guard(inv, state, victim)
     _check_provider_identity(victim)
-    label = victim.get("provider_label") or victim["provider"]
-    if inv.router.health_watch and serving[0]["provider"] == serving[1]["provider"]:
-        # After an emergency switch both slots may share a provider. Restore
-        # diversity on the next normal purchase, without an extra purchase.
-        label = choose_provider(inv, state).label
     state.data["pending_rotation"] = victim["id"]
     state.data["last_bridge_attempt"] = now()
     state.save()
@@ -671,6 +708,12 @@ def resume_bridge(inv: Inventory, state: State, candidate: str) -> None:
 def _switch_bridge(inv: Inventory, state: State, victim: dict, replacement: dict) -> None:
     _check_provider_identity(replacement)
     serving = state.serving_exits()
+    probation = (inv.router.health_watch and
+                 state.data.get("bridge_retired", {}).get(replacement["ipv4"], 0) > now())
+    passed = replacement.get("bridge_trial_passed")
+    if probation and passed and now() - passed < 600:
+        log("recently retired IP awaits a second independent trial")
+        return
     # The first check may now be several minutes old after provisioning.
     if inv.router.health_watch:
         _bridge_guard(inv, state, victim)
@@ -679,6 +722,13 @@ def _switch_bridge(inv: Inventory, state: State, victim: dict, replacement: dict
     pair = [replacement if n is victim else n for n in serving]
     client = state.get_client(inv.router.client)
     uris = [render.client_uri(inv, state, client, n) for n in pair]
+    if probation and not passed:
+        routermod.bridge(inv, state, uris=uris, mode="trial")
+        replacement["bridge_trial_passed"] = now()
+        state.data["bridge_trials"] = 0
+        state.save()
+        log("recently retired IP passed isolated trial, holding for next health window")
+        return
     routermod.bridge(inv, state, uris=uris)
     state.exits.remove(replacement)
     state.exits.insert(state.exits.index(victim), replacement)
